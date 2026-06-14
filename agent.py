@@ -18,6 +18,8 @@ Usage (once implemented):
     print(result["error"])   # None on success
 """
 
+import re
+
 from tools import search_listings, suggest_outfit, create_fit_card
 
 
@@ -34,14 +36,65 @@ def _new_session(query: str, wardrobe: dict) -> dict:
     You may add fields to this dict as needed for your implementation.
     """
     return {
-        "query": query,              # original user query
-        "parsed": {},                # extracted description / size / max_price
-        "search_results": [],        # list of matching listing dicts
-        "selected_item": None,       # top result, passed into suggest_outfit
-        "wardrobe": wardrobe,        # user's wardrobe dict
-        "outfit_suggestion": None,   # string returned by suggest_outfit
-        "fit_card": None,            # string returned by create_fit_card
-        "error": None,               # set if the interaction ended early
+        "query": query,
+        "parsed": {},
+        "search_results": [],
+        "selected_item": None,
+        "wardrobe": wardrobe,
+        "outfit_suggestion": None,
+        "fit_card": None,
+        "error": None,
+    }
+
+
+def _parse_query(query: str) -> dict:
+    """Extract description, size, and max_price from a natural language query."""
+    working = query.strip()
+    max_price = None
+    size = None
+
+    price_patterns = [
+        r"(?:under|below|max(?:imum)?|less than)\s*\$?\s*(\d+(?:\.\d+)?)",
+        r"\$\s*(\d+(?:\.\d+)?)\s*(?:or less|max)?",
+    ]
+    for pattern in price_patterns:
+        match = re.search(pattern, working, flags=re.IGNORECASE)
+        if match:
+            max_price = float(match.group(1))
+            working = re.sub(pattern, " ", working, count=1, flags=re.IGNORECASE)
+            break
+
+    size_patterns = [
+        r"\bsize\s+([A-Za-z0-9./\s-]+?)(?=\s+(?:under|below|max|for|and|with|what|how)|$)",
+        r"\bin\s+size\s+([A-Za-z0-9./\s-]+?)(?=\s+(?:under|below|max|for|and|with|what|how)|$)",
+        r"\bsize\s+([A-Za-z0-9./-]+)\b",
+    ]
+    for pattern in size_patterns:
+        match = re.search(pattern, working, flags=re.IGNORECASE)
+        if match:
+            size = match.group(1).strip()
+            working = re.sub(pattern, " ", working, count=1, flags=re.IGNORECASE)
+            break
+
+    # Remove common filler phrases
+    filler = [
+        r"\bwhat(?:'s| is) out there\b",
+        r"\bhow (?:would|should|could) i style (?:it|this)\??",
+        r"\bi(?:'m| am) looking for\b",
+        r"\bfind me\b",
+        r"\bshow me\b",
+    ]
+    for pattern in filler:
+        working = re.sub(pattern, " ", working, flags=re.IGNORECASE)
+
+    description = re.sub(r"\s+", " ", working).strip(" .,?")
+    if not description:
+        description = query.strip()
+
+    return {
+        "description": description,
+        "size": size,
+        "max_price": max_price,
     }
 
 
@@ -62,62 +115,75 @@ def run_agent(query: str, wardrobe: dict) -> dict:
         The session dict after the interaction completes. Check session["error"]
         first — if it is not None, the interaction ended early and the other
         output fields (outfit_suggestion, fit_card) will be None.
-
-    TODO — implement this function using the planning loop you designed in planning.md:
-
-        Step 1: Initialize the session with _new_session().
-
-        Step 2: Parse the user's query to extract a description, size, and
-                max_price. You can use regex, string splitting, or ask the LLM
-                to parse it — document your choice in planning.md.
-                Store the result in session["parsed"].
-
-        Step 3: Call search_listings() with the parsed parameters.
-                Store results in session["search_results"].
-                If no results: set session["error"] to a helpful message and
-                return the session early. Do NOT proceed to suggest_outfit
-                with empty input.
-
-        Step 4: Select the item to use (e.g., the top result).
-                Store it in session["selected_item"].
-
-        Step 5: Call suggest_outfit() with the selected item and wardrobe.
-                Store the result in session["outfit_suggestion"].
-
-        Step 6: Call create_fit_card() with the outfit suggestion and selected item.
-                Store the result in session["fit_card"].
-
-        Step 7: Return the session.
-
-    Before writing code, complete the Planning Loop and State Management sections
-    of planning.md — your implementation should match what you described there.
     """
-    # TODO: implement the planning loop
     session = _new_session(query, wardrobe)
-    session["error"] = "Planning loop not yet implemented."
+
+    parsed = _parse_query(query)
+    session["parsed"] = parsed
+
+    search_results = search_listings(
+        description=parsed["description"],
+        size=parsed.get("size"),
+        max_price=parsed.get("max_price"),
+    )
+    session["search_results"] = search_results
+
+    if not search_results:
+        session["error"] = (
+            "No listings found for your search. Try raising your max price, "
+            "removing the size filter, or using broader keywords like "
+            "'graphic tee' instead of a specific brand."
+        )
+        return session
+
+    session["selected_item"] = search_results[0]
+
+    session["outfit_suggestion"] = suggest_outfit(
+        session["selected_item"],
+        session["wardrobe"],
+    )
+
+    session["fit_card"] = create_fit_card(
+        session["outfit_suggestion"],
+        session["selected_item"],
+    )
+
     return session
 
 
 # ── CLI test ──────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    from utils.data_loader import get_example_wardrobe, get_empty_wardrobe
+    from utils.data_loader import get_example_wardrobe
 
-    print("=== Happy path: graphic tee ===\n")
+    def _print_state_flow(label: str, session: dict) -> None:
+        print(f"=== {label} ===\n")
+        if session["error"]:
+            print(f"ERROR (early exit): {session['error']}")
+            print(f"  search_results: {len(session['search_results'])} items")
+            print(f"  suggest_outfit called: no")
+            print(f"  create_fit_card called: no")
+            return
+
+        item = session["selected_item"]
+        print("Step 1 — search_listings")
+        print(f"  → selected_item: {item['title']} (id={item['id']})")
+        print("Step 2 — suggest_outfit(selected_item, wardrobe)")
+        print(f"  → same item id passed in: {item['id']}")
+        print(f"  → outfit_suggestion: {session['outfit_suggestion'][:80]}...")
+        print("Step 3 — create_fit_card(outfit_suggestion, selected_item)")
+        print(f"  → same item id passed in: {item['id']}")
+        print(f"  → fit_card: {session['fit_card'][:80]}...")
+
     session = run_agent(
         query="looking for a vintage graphic tee under $30",
         wardrobe=get_example_wardrobe(),
     )
-    if session["error"]:
-        print(f"Error: {session['error']}")
-    else:
-        print(f"Found: {session['selected_item']['title']}")
-        print(f"\nOutfit: {session['outfit_suggestion']}")
-        print(f"\nFit card: {session['fit_card']}")
+    _print_state_flow("Happy path — all 3 tools", session)
 
-    print("\n\n=== No-results path ===\n")
+    print("\n")
     session2 = run_agent(
         query="designer ballgown size XXS under $5",
         wardrobe=get_example_wardrobe(),
     )
-    print(f"Error message: {session2['error']}")
+    _print_state_flow("Failure path — search returns nothing", session2)
